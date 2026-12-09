@@ -1,0 +1,19 @@
+# Build outputs & staging
+x64/
+dist/
+D_work/
+R_research/
+
+# Logs, caches, backups
+*.log
+*.bak
+*.tmp
+*.o
+*.obj
+*.exe
+*.dll
+*.zip
+*.fxc
+*.pdb
+*.exp
+*.lib

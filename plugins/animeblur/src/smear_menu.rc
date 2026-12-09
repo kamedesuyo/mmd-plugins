@@ -1,0 +1,36 @@
+#include <windows.h>
+#include <commctrl.h>
+#include "menu_resources.h"
+
+IDD_SMEAR_DIALOG DIALOGEX 0, 0, 260, 270
+STYLE WS_THICKFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN
+CAPTION "モデルのお化け (AnimeBlur / 即時反映)"
+FONT 9, "ＭＳ Ｐゴシック"
+BEGIN
+    LTEXT           "モデル:", -1, 10, 12, 34, 10
+    COMBOBOX        IDC_SMEAR_MODEL, 46, 9, 168, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "更新", IDC_SMEAR_REFRESH, 218, 8, 32, 14
+
+    AUTOCHECKBOX    "AnimeBlur を有効にする", IDC_SMEAR_ENABLE, 10, 29, 220, 12, WS_TABSTOP
+    AUTOCHECKBOX    "輪郭線 (エッジ) もお化けに合わせて伸ばす", IDC_SMEAR_EDGE, 18, 44, 220, 12, WS_TABSTOP
+
+    LTEXT           "残り具合 (1~4):", -1, 10, 64, 62, 10
+    CONTROL         "", IDC_SMEAR_LEN, "msctls_trackbar32", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 74, 60, 138, 18
+    RTEXT           "1", IDC_SMEAR_LEN_VAL, 216, 64, 34, 10
+
+    LTEXT           "崩し (Break):", -1, 10, 86, 62, 10
+    CONTROL         "", IDC_SMEAR_BREAK, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 74, 82, 138, 18
+    RTEXT           "1.00", IDC_SMEAR_BREAK_VAL, 216, 86, 34, 10
+
+    LTEXT           "鋭さ (Pow):", -1, 10, 108, 62, 10
+    CONTROL         "", IDC_SMEAR_POW, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 74, 104, 138, 18
+    RTEXT           "3.00", IDC_SMEAR_POW_VAL, 216, 108, 34, 10
+
+    LTEXT           "コマ保持:", -1, 10, 130, 62, 10
+    COMBOBOX        IDC_SMEAR_HOLD, 76, 127, 174, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "除外材質一覧 (チェックで除外):", -1, 10, 149, 180, 10
+    CONTROL         "", IDC_SMEAR_EXCLUDE, "SysListView32", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS | WS_BORDER | WS_VSCROLL | WS_TABSTOP, 10, 161, 240, 82
+
+    PUSHBUTTON      "閉じる", IDCANCEL, 105, 249, 50, 14
+END

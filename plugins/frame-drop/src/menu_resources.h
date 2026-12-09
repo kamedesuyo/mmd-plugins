@@ -1,0 +1,5 @@
+#define IDD_FRAME_DROP 101
+#define IDC_MODEL 1001
+#define IDC_ENABLED 1002
+#define IDC_RATE 1003
+#define IDC_UNIT 1004
