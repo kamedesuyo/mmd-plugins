@@ -18,6 +18,7 @@ struct PluginRecord {
 
 struct LoaderSnapshot {
     std::wstring pluginsDir;
+    std::wstring iniPath;
     std::wstring backendName;
     bool enabled = true;
     std::vector<PluginRecord> plugins;
@@ -31,12 +32,22 @@ class LoaderMenu {
     static constexpr UINT kCmdShowList = 48101;
     static constexpr UINT kCmdReload = 48102;
     static constexpr UINT kCmdOpenDir = 48103;
+    static constexpr UINT kCmdHint = 48104;
+    static constexpr UINT kCmdPluginBase = 48120;
+    static constexpr UINT kMaxMenuPlugins = 64;
     static constexpr UINT_PTR kSubclassId = 4810;
+
+    struct ToggleEntry {
+        std::wstring fileName;
+        bool enabled = true;
+    };
 
     HWND window_ = nullptr;
     HMENU popup_ = nullptr;
     SnapshotCallback getSnapshot_ = nullptr;
     ReloadCallback onReload_ = nullptr;
+    std::wstring iniPath_;
+    std::vector<ToggleEntry> toggles_;
 
     static std::wstring utf8ToWide(const std::string &s) {
         if (s.empty())
@@ -97,10 +108,28 @@ class LoaderMenu {
         }
     }
 
+    void togglePluginAt(size_t idx) {
+        if (idx >= toggles_.size() || iniPath_.empty())
+            return;
+        toggles_[idx].enabled = !toggles_[idx].enabled;
+        const bool nowEnabled = toggles_[idx].enabled;
+        // Write to [Disabled] section of MMD_Plugins.ini: 1 = disabled, nullptr = remove key (enabled).
+        WritePrivateProfileStringW(L"Disabled", toggles_[idx].fileName.c_str(),
+                                   nowEnabled ? nullptr : L"1", iniPath_.c_str());
+        if (popup_) {
+            CheckMenuItem(popup_, static_cast<UINT>(kCmdPluginBase + idx),
+                          MF_BYCOMMAND | (nowEnabled ? MF_CHECKED : MF_UNCHECKED));
+        }
+    }
+
     static LRESULT CALLBACK subclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR refData) {
         auto *self = reinterpret_cast<LoaderMenu *>(refData);
         if (msg == WM_COMMAND && lp == 0 && self) {
             const UINT cmd = LOWORD(wp);
+            if (cmd >= kCmdPluginBase && cmd < kCmdPluginBase + kMaxMenuPlugins) {
+                self->togglePluginAt(static_cast<size_t>(cmd - kCmdPluginBase));
+                return 0;
+            }
             if (cmd == kCmdShowList) {
                 self->showPluginList();
                 return 0;
@@ -145,6 +174,26 @@ class LoaderMenu {
         HMENU popup = CreatePopupMenu();
         if (!popup)
             return;
+
+        toggles_.clear();
+        iniPath_.clear();
+        if (snapCb) {
+            LoaderSnapshot snap = snapCb();
+            iniPath_ = snap.iniPath;
+            for (const auto &p : snap.plugins) {
+                if (toggles_.size() >= kMaxMenuPlugins)
+                    break;
+                const bool isEnabled = (p.role != "Disabled");
+                const UINT cmdId = static_cast<UINT>(kCmdPluginBase + toggles_.size());
+                toggles_.push_back({p.fileName, isEnabled});
+                AppendMenuW(popup, MF_STRING | (isEnabled ? MF_CHECKED : MF_UNCHECKED), cmdId, p.fileName.c_str());
+            }
+            if (!toggles_.empty()) {
+                AppendMenuW(popup, MF_STRING | MF_GRAYED, kCmdHint, L"※ON/OFF切替は次回 MMD 起動時に反映");
+                AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+            }
+        }
+
         AppendMenuW(popup, MF_STRING, kCmdShowList, L"プラグイン一覧(&L)...");
         AppendMenuW(popup, MF_STRING, kCmdReload, L"プラグイン再読み込み(&R)");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);

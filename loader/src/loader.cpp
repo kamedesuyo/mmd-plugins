@@ -238,6 +238,7 @@ void initLoader() {
     snap.pluginsDir = pluginsDir.wstring();
     snap.backendName = backendPath.empty() ? L"(none)" : backendPath.filename().wstring();
     snap.enabled = cfg.enable;
+    snap.iniPath = (getExeDir() / L"MMD_Plugins.ini").wstring();
     snap.chainSummary = "loader -> backend";
 
     if (cfg.log) {
