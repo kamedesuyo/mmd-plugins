@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "audio_pipeline.h"
+#include "avi_transcoder.h"
 #include "bg_video_cache.h"
 #include "config.h"
 #include "interfaces.h"
@@ -255,11 +256,109 @@ void testConfigAndDllExports() {
 
 } // namespace
 
+void testAviTranscoderToMp4AndPng() {
+    std::printf("[test] AVI -> MP4 (H.264+AAC) & PNG Transcoder ...\n");
+    fs::path tmpDir = fs::temp_directory_path() / L"mmd_mp_test_avi_transcode";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    fs::path aviPath = tmpDir / L"sample_mmd.avi";
+    const uint32_t W = 64, H = 48;
+    const int kFrames = 10;
+
+    // Create a real uncompressed RGB24 AVI + 48kHz stereo PCM audio via AVIFIL32.
+    AVIFileInit();
+    PAVIFILE avi = nullptr;
+    HRESULT hr = AVIFileOpenW(&avi, aviPath.c_str(), OF_CREATE | OF_WRITE, nullptr);
+    CHECK(SUCCEEDED(hr) && avi != nullptr, "AVIFileOpenW create sample_mmd.avi");
+    if (avi) {
+        AVISTREAMINFOW vInfo{};
+        vInfo.fccType = streamtypeVIDEO;
+        vInfo.fccHandler = mmioFOURCC('D', 'I', 'B', ' ');
+        vInfo.dwScale = 1;
+        vInfo.dwRate = 30;
+        vInfo.dwLength = kFrames;
+        SetRect(&vInfo.rcFrame, 0, 0, static_cast<int>(W), static_cast<int>(H));
+
+        PAVISTREAM vStream = nullptr;
+        CHECK(SUCCEEDED(AVIFileCreateStreamW(avi, &vStream, &vInfo)) && vStream, "AVIFileCreateStreamW video");
+        if (vStream) {
+            BITMAPINFOHEADER bih{};
+            bih.biSize = sizeof(BITMAPINFOHEADER);
+            bih.biWidth = static_cast<LONG>(W);
+            bih.biHeight = static_cast<LONG>(H);
+            bih.biPlanes = 1;
+            bih.biBitCount = 24;
+            bih.biCompression = BI_RGB;
+            bih.biSizeImage = W * H * 3;
+            CHECK(SUCCEEDED(AVIStreamSetFormat(vStream, 0, &bih, sizeof(bih))), "AVIStreamSetFormat video");
+            std::vector<uint8_t> bgr(W * H * 3, 0);
+            for (int f = 0; f < kFrames; ++f) {
+                for (size_t i = 0; i < W * H; ++i) {
+                    bgr[i * 3 + 0] = static_cast<uint8_t>((f * 20) & 0xFF);
+                    bgr[i * 3 + 1] = 128;
+                    bgr[i * 3 + 2] = 200;
+                }
+                CHECK(SUCCEEDED(AVIStreamWrite(vStream, f, 1, bgr.data(), static_cast<LONG>(bgr.size()),
+                                               AVIIF_KEYFRAME, nullptr, nullptr)),
+                      "AVIStreamWrite video frame");
+            }
+            AVIStreamRelease(vStream);
+        }
+
+        // Audio stream (48kHz stereo 16-bit PCM, ~0.33s)
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 2;
+        wfx.nSamplesPerSec = 48000;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 4;
+        wfx.nAvgBytesPerSec = 48000 * 4;
+
+        const LONG aSamples = 16000;
+        AVISTREAMINFOW aInfo{};
+        aInfo.fccType = streamtypeAUDIO;
+        aInfo.dwScale = wfx.nBlockAlign;
+        aInfo.dwRate = wfx.nAvgBytesPerSec;
+        aInfo.dwSampleSize = wfx.nBlockAlign;
+        aInfo.dwLength = aSamples;
+
+        PAVISTREAM aStream = nullptr;
+        CHECK(SUCCEEDED(AVIFileCreateStreamW(avi, &aStream, &aInfo)) && aStream, "AVIFileCreateStreamW audio");
+        if (aStream) {
+            CHECK(SUCCEEDED(AVIStreamSetFormat(aStream, 0, &wfx, sizeof(wfx))), "AVIStreamSetFormat audio");
+            std::vector<int16_t> pcm(static_cast<size_t>(aSamples) * 2, 1000);
+            CHECK(SUCCEEDED(AVIStreamWrite(aStream, 0, aSamples, pcm.data(),
+                                           static_cast<LONG>(pcm.size() * sizeof(int16_t)), 0, nullptr, nullptr)),
+                  "AVIStreamWrite audio");
+            AVIStreamRelease(aStream);
+        }
+        AVIFileRelease(avi);
+    }
+    AVIFileExit();
+
+    MediaPipeConfig cfg;
+    std::wstring err;
+    fs::path outMp4 = tmpDir / L"transcoded.mp4";
+    CHECK(transcodeAviToTarget(aviPath, outMp4, cfg, err), "transcodeAviToTarget(.mp4)");
+    CHECK(fs::exists(outMp4) && fs::file_size(outMp4) > 1024, "Transcoded MP4 (H.264+AAC) exists & non-empty");
+
+    fs::path outPng = tmpDir / L"seq.png";
+    CHECK(transcodeAviToTarget(aviPath, outPng, cfg, err), "transcodeAviToTarget(.png)");
+    CHECK(fs::exists(tmpDir / L"seq_00000.png") && fs::exists(tmpDir / L"seq.wav"),
+          "Transcoded PNG seq + companion WAV exist");
+
+    std::printf("  [ok] AVI -> MP4 (H.264+AAC) & PNG sequence verified\n");
+    fs::remove_all(tmpDir, ec);
+}
+
 int main() {
     testTimeAnchor();
     testLipSyncVsqxAndVpr();
     testAudioPipeline();
     testExportsAndRoundtrip();
+    testAviTranscoderToMp4AndPng();
     testConfigAndDllExports();
     if (g_failures == 0) {
         std::printf("\nALL MEDIAPIPE TESTS PASSED.\n");

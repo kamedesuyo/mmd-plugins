@@ -1,11 +1,14 @@
 #include <windows.h>
+#include <commdlg.h>
 #include <atomic>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <mutex>
 #include <string>
 
 #include "audio_pipeline.h"
+#include "avi_transcoder.h"
 #include "bg_video_cache.h"
 #include "config.h"
 #include "interfaces.h"
@@ -48,6 +51,295 @@ void writeDebugLog(const std::string &msg) {
     std::fclose(f);
 }
 
+// ---------------------------------------------------------------------------
+// 1. IAT Hooking for COMDLG32.dll (GetOpenFileNameW & GetSaveFileNameW)
+// ---------------------------------------------------------------------------
+using PFN_GetOpenFileNameW = BOOL(WINAPI *)(LPOPENFILENAMEW);
+using PFN_GetSaveFileNameW = BOOL(WINAPI *)(LPOPENFILENAMEW);
+
+PFN_GetOpenFileNameW g_origGetOpenFileNameW = nullptr;
+PFN_GetSaveFileNameW g_origGetSaveFileNameW = nullptr;
+
+bool filterContainsToken(const wchar_t *filter, const wchar_t *token) {
+    if (!filter || !token)
+        return false;
+    const wchar_t *p = filter;
+    while (*p != L'\0') {
+        // Case-insensitive substring check in each null-terminated segment
+        std::wstring seg(p);
+        for (wchar_t &c : seg) {
+            if (c >= L'A' && c <= L'Z')
+                c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (seg.find(token) != std::wstring::npos)
+            return true;
+        p += std::wcslen(p) + 1;
+    }
+    return false;
+}
+
+struct PendingExportJob {
+    HWND ownerHwnd = nullptr;
+    std::filesystem::path tempAviPath;
+    std::filesystem::path finalTargetPath;
+    MediaPipeConfig config;
+};
+
+bool isFileExclusiveReadable(const std::filesystem::path &p) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    bool ok = (GetFileSizeEx(h, &sz) != FALSE && sz.QuadPart > 0);
+    CloseHandle(h);
+    return ok;
+}
+
+DWORD WINAPI exportWatcherThread(LPVOID param) {
+    std::unique_ptr<PendingExportJob> job(static_cast<PendingExportJob *>(param));
+    if (!job)
+        return 0;
+
+    // Phase 1: Wait for MMD to start creating the temp AVI (user may be configuring MMD's AVI dialog).
+    // If the user cancels MMD's AVI dialog, the file never appears and the main window becomes active again.
+    bool appeared = false;
+    int idleChecksAfterEnable = 0;
+    for (int i = 0; i < 6000; ++i) { // up to 10 minutes waiting in settings dialog
+        std::error_code ec;
+        if (std::filesystem::exists(job->tempAviPath, ec)) {
+            appeared = true;
+            break;
+        }
+        // Detect dialog cancel: if main window is enabled & foreground and no dialog is open for 3+ seconds
+        if (job->ownerHwnd && IsWindow(job->ownerHwnd) && IsWindowEnabled(job->ownerHwnd)) {
+            HWND fg = GetForegroundWindow();
+            if (fg == job->ownerHwnd) {
+                ++idleChecksAfterEnable;
+                if (idleChecksAfterEnable >= 25) { // ~2.5s back on main window without creating file
+                    return 0;
+                }
+            } else {
+                idleChecksAfterEnable = 0;
+            }
+        }
+        Sleep(100);
+    }
+    if (!appeared)
+        return 0;
+
+    // Phase 2: Wait until MMD finishes writing and closes the temp AVI (exclusive read succeeds + size stable).
+    uint64_t lastSize = 0;
+    int stableTicks = 0;
+    for (int i = 0; i < 36000; ++i) { // up to 1 hour render
+        std::error_code ec;
+        if (!std::filesystem::exists(job->tempAviPath, ec))
+            return 0;
+        if (isFileExclusiveReadable(job->tempAviPath)) {
+            uint64_t sz = std::filesystem::file_size(job->tempAviPath, ec);
+            if (!ec && sz > 0 && sz == lastSize) {
+                ++stableTicks;
+                if (stableTicks >= 3) // ~0.6s stable & unlocked
+                    break;
+            } else {
+                lastSize = sz;
+                stableTicks = 0;
+            }
+        }
+        Sleep(200);
+    }
+
+    // Phase 3: Transcode temp AVI -> target MP4 / MOV / PNG sequence.
+    std::wstring err;
+    const bool ok = transcodeAviToTarget(job->tempAviPath, job->finalTargetPath, job->config, err);
+    if (ok) {
+        std::error_code ec;
+        std::filesystem::remove(job->tempAviPath, ec);
+        std::wstring msg = L"出力が完了しました:\n" + job->finalTargetPath.wstring();
+        MessageBoxW(job->ownerHwnd, msg.c_str(), L"mmd-mediapipe - 出力完了", MB_OK | MB_ICONINFORMATION);
+    } else {
+        std::wstring msg = L"変換に失敗しました:\n" + err + L"\n\n元の一時 AVI は残してあります:\n" +
+                           job->tempAviPath.wstring();
+        MessageBoxW(job->ownerHwnd, msg.c_str(), L"mmd-mediapipe - 出力エラー", MB_OK | MB_ICONWARNING);
+    }
+    return 0;
+}
+
+BOOL WINAPI hookedGetOpenFileNameW(LPOPENFILENAMEW ofn) {
+    if (!g_origGetOpenFileNameW)
+        return FALSE;
+    if (!ofn || !filterContainsToken(ofn->lpstrFilter, L"*.wav")) {
+        return g_origGetOpenFileNameW(ofn);
+    }
+
+    // Expand WAV open dialog to accept MP3 / M4A / AAC / FLAC as well.
+    static const wchar_t kAudioFilter[] =
+        L"音声ファイル (*.wav;*.mp3;*.m4a;*.aac;*.flac)\0*.wav;*.mp3;*.m4a;*.aac;*.flac\0"
+        L"WAV files (*.wav)\0*.wav\0"
+        L"All Files (*.*)\0*.*\0";
+
+    const LPCWSTR origFilter = ofn->lpstrFilter;
+    const LPCWSTR origTitle = ofn->lpstrTitle;
+    const DWORD origFilterIndex = ofn->nFilterIndex;
+
+    ofn->lpstrFilter = kAudioFilter;
+    ofn->nFilterIndex = 1;
+    ofn->lpstrTitle = L"音声ファイル読込 (WAV / MP3 / M4A / FLAC)";
+
+    const BOOL res = g_origGetOpenFileNameW(ofn);
+
+    ofn->lpstrFilter = origFilter;
+    ofn->lpstrTitle = origTitle;
+    ofn->nFilterIndex = origFilterIndex;
+
+    if (!res || !ofn->lpstrFile || ofn->lpstrFile[0] == L'\0')
+        return res;
+
+    std::filesystem::path chosen(ofn->lpstrFile);
+    AudioCacheManager cache({}, g_config.audioCacheDays);
+    std::filesystem::path mmdWav;
+    bool hit = false;
+    if (cache.resolveOrConvertToMmdWav(chosen, static_cast<uint32_t>(g_config.maxSampleRate), mmdWav, hit)) {
+        std::wstring ws = mmdWav.wstring();
+        if (ws.size() + 1 <= ofn->nMaxFile) {
+            std::memcpy(ofn->lpstrFile, ws.c_str(), (ws.size() + 1) * sizeof(wchar_t));
+            ofn->nFileOffset = static_cast<WORD>(mmdWav.parent_path().wstring().size() + 1);
+            size_t dotPos = ws.find_last_of(L'.');
+            ofn->nFileExtension = (dotPos != std::wstring::npos) ? static_cast<WORD>(dotPos + 1) : 0;
+        }
+    }
+    return res;
+}
+
+BOOL WINAPI hookedGetSaveFileNameW(LPOPENFILENAMEW ofn) {
+    if (!g_origGetSaveFileNameW)
+        return FALSE;
+    if (!ofn || !filterContainsToken(ofn->lpstrFilter, L"*.avi")) {
+        return g_origGetSaveFileNameW(ofn);
+    }
+
+    static const wchar_t kVideoFilter[] =
+        L"MP4 動画 (H.264) (*.mp4)\0*.mp4\0"
+        L"AVI 動画 (MMD標準) (*.avi)\0*.avi\0"
+        L"透過 MOV 動画 (*.mov)\0*.mov\0"
+        L"PNG 連番画像 (*.png)\0*.png\0"
+        L"All Files (*.*)\0*.*\0";
+
+    const LPCWSTR origFilter = ofn->lpstrFilter;
+    const LPCWSTR origTitle = ofn->lpstrTitle;
+    const LPCWSTR origDefExt = ofn->lpstrDefExt;
+    const DWORD origFilterIndex = ofn->nFilterIndex;
+
+    ofn->lpstrFilter = kVideoFilter;
+    ofn->nFilterIndex = 1;
+    ofn->lpstrTitle = L"動画ファイルに出力 (MP4 / AVI / MOV / PNG)";
+    ofn->lpstrDefExt = L"mp4";
+
+    const BOOL res = g_origGetSaveFileNameW(ofn);
+
+    const DWORD selectedFilter = ofn->nFilterIndex;
+    ofn->lpstrFilter = origFilter;
+    ofn->lpstrTitle = origTitle;
+    ofn->lpstrDefExt = origDefExt;
+    ofn->nFilterIndex = origFilterIndex;
+
+    if (!res || !ofn->lpstrFile || ofn->lpstrFile[0] == L'\0')
+        return res;
+
+    std::filesystem::path targetPath(ofn->lpstrFile);
+    std::wstring ext = toLowerExt(targetPath);
+    if (ext.empty()) {
+        if (selectedFilter == 1) ext = L".mp4";
+        else if (selectedFilter == 2) ext = L".avi";
+        else if (selectedFilter == 3) ext = L".mov";
+        else if (selectedFilter == 4) ext = L".png";
+        else ext = L".mp4";
+        targetPath += ext;
+    }
+
+    // Native AVI: hand straight back to MMD untouched.
+    if (ext == L".avi") {
+        return TRUE;
+    }
+
+    if (ext == L".mp4" || ext == L".mov" || ext == L".png") {
+        wchar_t tmpDir[MAX_PATH] = {};
+        if (GetTempPathW(MAX_PATH, tmpDir) == 0)
+            return TRUE;
+
+        wchar_t tmpName[128] = {};
+        std::swprintf(tmpName, 128, L"mmd_mp_export_%lu_%llu.avi",
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      static_cast<unsigned long long>(GetTickCount64()));
+        std::filesystem::path tmpAvi = std::filesystem::path(tmpDir) / tmpName;
+        std::wstring tmpStr = tmpAvi.wstring();
+        if (tmpStr.size() + 1 > ofn->nMaxFile)
+            return TRUE;
+
+        std::memcpy(ofn->lpstrFile, tmpStr.c_str(), (tmpStr.size() + 1) * sizeof(wchar_t));
+        ofn->nFileOffset = static_cast<WORD>(tmpAvi.parent_path().wstring().size() + 1);
+        size_t dotPos = tmpStr.find_last_of(L'.');
+        ofn->nFileExtension = (dotPos != std::wstring::npos) ? static_cast<WORD>(dotPos + 1) : 0;
+
+        auto *job = new PendingExportJob();
+        job->ownerHwnd = ofn->hwndOwner;
+        job->tempAviPath = tmpAvi;
+        job->finalTargetPath = targetPath;
+        job->config = g_config;
+
+        HANDLE th = CreateThread(nullptr, 0, exportWatcherThread, job, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            delete job;
+        }
+    }
+    return TRUE;
+}
+
+bool patchModuleIat(HMODULE mod, const char *dllName, const char *funcName, void *newFn, void **outOrig) {
+    if (!mod || !dllName || !funcName || !newFn)
+        return false;
+    auto *base = reinterpret_cast<uint8_t *>(mod);
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+    auto *nt = reinterpret_cast<IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return false;
+    const auto &impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (impDir.VirtualAddress == 0 || impDir.Size == 0)
+        return false;
+
+    auto *desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + impDir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char *name = reinterpret_cast<const char *>(base + desc->Name);
+        if (_stricmp(name, dllName) != 0)
+            continue;
+        auto *origThunk = reinterpret_cast<IMAGE_THUNK_DATA64 *>(
+            base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto *iatThunk = reinterpret_cast<IMAGE_THUNK_DATA64 *>(base + desc->FirstThunk);
+        for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
+            if (IMAGE_SNAP_BY_ORDINAL64(origThunk->u1.Ordinal))
+                continue;
+            auto *ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(base + origThunk->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char *>(ibn->Name), funcName) == 0) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(&iatThunk->u1.Function, sizeof(void *), PAGE_READWRITE, &oldProt)) {
+                    if (outOrig)
+                        *outOrig = reinterpret_cast<void *>(iatThunk->u1.Function);
+                    iatThunk->u1.Function = reinterpret_cast<ULONGLONG>(newFn);
+                    VirtualProtect(&iatThunk->u1.Function, sizeof(void *), oldProt, &oldProt);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Native MMD Menu Relabeling (WAV -> 音声, AVI出力 -> 動画出力)
+// ---------------------------------------------------------------------------
 void relabelMenuItemsRecursive(HMENU menu) {
     if (!menu)
         return;
@@ -65,10 +357,8 @@ void relabelMenuItemsRecursive(HMENU menu) {
         const wchar_t *replacement = nullptr;
         if (std::wcsstr(label, L"WAV") && (std::wcsstr(label, L"読込") || std::wcsstr(label, L"読込み") || std::wcsstr(label, L"load"))) {
             replacement = L"音声ﾌｧｲﾙ読込 (WAV/MP3)(&W)";
-        } else if (std::wcsstr(label, L"背景") && std::wcsstr(label, L"AVI")) {
-            replacement = L"背景動画ﾌｧｲﾙ読込 (AVI/MP4)(&A)";
         } else if (std::wcsstr(label, L"AVI") && (std::wcsstr(label, L"出力") || std::wcsstr(label, L"render"))) {
-            replacement = L"動画ﾌｧｲﾙに出力 (AVI/MP4)(&V)";
+            replacement = L"動画ﾌｧｲﾙに出力 (MP4/AVI)(&V)";
         }
 
         if (replacement) {
@@ -129,8 +419,16 @@ void initRuntime() {
                       ", prunedAudio=" + std::to_string(pruned) + ")");
     }
 
-    // Relabel MMD's WAV/AVI menu items to reflect extended audio/video support.
-    if (GetProcAddress(GetModuleHandleW(nullptr), "ExpGetEnglishMode") != nullptr) {
+    // Hook MMD's COMDLG32 file dialogs & relabel WAV/AVI menus only inside real MikuMikuDance.exe.
+    HMODULE hostExe = GetModuleHandleW(nullptr);
+    if (hostExe && GetProcAddress(hostExe, "ExpGetEnglishMode") != nullptr) {
+        patchModuleIat(hostExe, "COMDLG32.dll", "GetOpenFileNameW",
+                       reinterpret_cast<void *>(&hookedGetOpenFileNameW),
+                       reinterpret_cast<void **>(&g_origGetOpenFileNameW));
+        patchModuleIat(hostExe, "COMDLG32.dll", "GetSaveFileNameW",
+                       reinterpret_cast<void *>(&hookedGetSaveFileNameW),
+                       reinterpret_cast<void **>(&g_origGetSaveFileNameW));
+
         HANDLE th = CreateThread(nullptr, 0, menuRelabelWatcherThread, nullptr, 0, nullptr);
         if (th)
             CloseHandle(th);

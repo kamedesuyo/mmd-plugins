@@ -506,7 +506,8 @@ class Mp4MfExporter {
     }
 
     bool open(const std::filesystem::path &outPath, uint32_t width, uint32_t height, double fps,
-              bool useHevc, uint32_t bitrateKbps, bool preferHw, int64_t startFrame = 0) {
+              bool useHevc, uint32_t bitrateKbps, bool preferHw, int64_t startFrame = 0,
+              const PcmAudio *optionalAudio = nullptr) {
         close();
         srcWidth_ = width;
         srcHeight_ = height;
@@ -517,6 +518,38 @@ class Mp4MfExporter {
         outPath_ = outPath;
         codecName_ = useHevc ? "h265" : "h264";
         frameIdx_ = 0;
+        hasAudioStream_ = false;
+        pendingAudio_ = PcmAudio{};
+
+        if (optionalAudio && !optionalAudio->samples.empty() && optionalAudio->channels > 0 && optionalAudio->sampleRate > 0) {
+            PcmAudio norm = normalizePcmForMmd(*optionalAudio, 48000u);
+            if (norm.sampleRate != 44100u && norm.sampleRate != 48000u) {
+                // Resample to 48000 Hz for standard AAC encoder compatibility.
+                PcmAudio rs;
+                rs.sampleRate = 48000u;
+                rs.channels = norm.channels;
+                rs.bitsPerSample = 16;
+                const size_t srcFrames = norm.samples.size() / norm.channels;
+                const double ratio = static_cast<double>(norm.sampleRate) / 48000.0;
+                const size_t dstFrames = static_cast<size_t>(std::floor(static_cast<double>(srcFrames) / ratio));
+                rs.samples.resize(dstFrames * norm.channels);
+                for (size_t i = 0; i < dstFrames; ++i) {
+                    double sp = static_cast<double>(i) * ratio;
+                    size_t i0 = std::min(static_cast<size_t>(sp), srcFrames > 0 ? srcFrames - 1 : 0);
+                    size_t i1 = std::min(i0 + 1, srcFrames > 0 ? srcFrames - 1 : 0);
+                    double frac = sp - static_cast<double>(i0);
+                    for (uint16_t c = 0; c < norm.channels; ++c) {
+                        double v = norm.samples[i0 * norm.channels + c] * (1.0 - frac) +
+                                   norm.samples[i1 * norm.channels + c] * frac;
+                        rs.samples[i * norm.channels + c] =
+                            static_cast<int16_t>(std::clamp(static_cast<int32_t>(std::llround(v)), -32768, 32767));
+                    }
+                }
+                pendingAudio_ = std::move(rs);
+            } else {
+                pendingAudio_ = std::move(norm);
+            }
+        }
 
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         didCo_ = SUCCEEDED(hrCo);
@@ -527,6 +560,7 @@ class Mp4MfExporter {
         didMf_ = true;
 
         auto tryInit = [&](bool hw) -> bool {
+            hasAudioStream_ = false;
             IMFAttributes *attrs = nullptr;
             if (FAILED(MFCreateAttributes(&attrs, 2)) || !attrs)
                 return false;
@@ -567,6 +601,39 @@ class Mp4MfExporter {
             inType->Release();
             if (FAILED(hr))
                 return false;
+
+            // Optional AAC audio stream
+            if (!pendingAudio_.samples.empty()) {
+                IMFMediaType *aOut = nullptr;
+                IMFMediaType *aIn = nullptr;
+                if (SUCCEEDED(MFCreateMediaType(&aOut)) && aOut &&
+                    SUCCEEDED(MFCreateMediaType(&aIn)) && aIn) {
+                    aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+                    aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u);
+                    aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, pendingAudio_.sampleRate);
+                    aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, pendingAudio_.channels);
+                    aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000u); // 192 kbps
+
+                    aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                    aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u);
+                    aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, pendingAudio_.sampleRate);
+                    aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, pendingAudio_.channels);
+                    aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, pendingAudio_.channels * 2u);
+                    aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                                   pendingAudio_.sampleRate * pendingAudio_.channels * 2u);
+
+                    DWORD aIdx = 0;
+                    if (SUCCEEDED(writer_->AddStream(aOut, &aIdx)) &&
+                        SUCCEEDED(writer_->SetInputMediaType(aIdx, aIn, nullptr))) {
+                        audioStreamIdx_ = aIdx;
+                        hasAudioStream_ = true;
+                    }
+                }
+                if (aOut) aOut->Release();
+                if (aIn) aIn->Release();
+            }
 
             if (FAILED(writer_->BeginWriting()))
                 return false;
@@ -633,9 +700,49 @@ class Mp4MfExporter {
         return ok;
     }
 
+    bool writePendingAudio() {
+        if (!writer_ || !hasAudioStream_ || pendingAudio_.samples.empty())
+            return true;
+        const uint32_t sr = pendingAudio_.sampleRate;
+        const uint16_t ch = pendingAudio_.channels;
+        const size_t totalFrames = pendingAudio_.samples.size() / ch;
+        const size_t chunkFrames = sr; // 1 second per sample
+        size_t pos = 0;
+        while (pos < totalFrames) {
+            const size_t n = std::min(chunkFrames, totalFrames - pos);
+            const DWORD bytes = static_cast<DWORD>(n * ch * sizeof(int16_t));
+            IMFMediaBuffer *buf = nullptr;
+            if (FAILED(MFCreateMemoryBuffer(bytes, &buf)) || !buf)
+                return false;
+            BYTE *dst = nullptr;
+            if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr)) && dst) {
+                std::memcpy(dst, pendingAudio_.samples.data() + pos * ch, bytes);
+                buf->Unlock();
+                buf->SetCurrentLength(bytes);
+            }
+            IMFSample *sample = nullptr;
+            bool ok = false;
+            if (SUCCEEDED(MFCreateSample(&sample)) && sample) {
+                sample->AddBuffer(buf);
+                const LONGLONG t100ns = static_cast<LONGLONG>(std::llround(static_cast<double>(pos) * 10000000.0 / sr));
+                const LONGLONG d100ns = static_cast<LONGLONG>(std::llround(static_cast<double>(n) * 10000000.0 / sr));
+                sample->SetSampleTime(t100ns);
+                sample->SetSampleDuration(d100ns);
+                ok = SUCCEEDED(writer_->WriteSample(audioStreamIdx_, sample));
+                sample->Release();
+            }
+            buf->Release();
+            if (!ok)
+                return false;
+            pos += n;
+        }
+        return true;
+    }
+
     bool finish(bool writeSidecar = false) {
         bool ok = false;
         if (writer_) {
+            writePendingAudio();
             ok = SUCCEEDED(writer_->Finalize());
         }
         close();
@@ -667,11 +774,15 @@ class Mp4MfExporter {
             CoUninitialize();
             didCo_ = false;
         }
+        hasAudioStream_ = false;
     }
 
   private:
     IMFSinkWriter *writer_ = nullptr;
     DWORD videoStreamIdx_ = 0;
+    DWORD audioStreamIdx_ = 0;
+    bool hasAudioStream_ = false;
+    PcmAudio pendingAudio_;
     uint32_t srcWidth_ = 0, srcHeight_ = 0;
     uint32_t encWidth_ = 0, encHeight_ = 0;
     double fps_ = 30.0;
