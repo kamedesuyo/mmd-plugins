@@ -11,7 +11,7 @@ try {
     New-Item -ItemType Directory -Force 'x64' | Out-Null
 
     Write-Host "[build] Compiling x64\mmd-mediapipe.dll ..."
-    & $compiler -std=c++17 -O3 -Wall -Wextra -static -shared -s -Isrc src/mmd_mediapipe.cpp -o x64/mmd-mediapipe.dll -lole32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshlwapi -lcomdlg32 -lavifil32
+    & $compiler -std=c++17 -O3 -Wall -Wextra -static -shared -s -Isrc src/mmd_mediapipe.cpp -o x64/mmd-mediapipe.dll -lole32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshlwapi -lcomdlg32 -lavifil32 -lcomctl32 -lshell32
     if ($LASTEXITCODE) { throw 'Failed to build x64\mmd-mediapipe.dll' }
     Write-Host "[build] Built x64\mmd-mediapipe.dll"
 

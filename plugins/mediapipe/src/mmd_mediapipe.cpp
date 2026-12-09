@@ -1,5 +1,7 @@
 #include <windows.h>
+#include <commctrl.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <atomic>
 #include <cstdio>
 #include <cwchar>
@@ -22,7 +24,25 @@ using namespace mmd_mediapipe;
 HMODULE g_selfModule = nullptr;
 std::once_flag g_initOnce;
 MediaPipeConfig g_config;
+std::filesystem::path g_iniPath;
+std::mutex g_cfgMtx;
 std::mutex g_logMtx;
+
+HWND g_mainHwnd = nullptr;
+HMENU g_exportSettingsMenu = nullptr;
+HHOOK g_uiHook = nullptr;
+std::atomic<bool> g_uiAttached{false};
+
+constexpr UINT_PTR kSubclassId = 4830;
+constexpr UINT kCmdCodecH264      = 48301;
+constexpr UINT kCmdCodecH265      = 48302;
+constexpr UINT kCmdBitrateAuto    = 48303;
+constexpr UINT kCmdBitrateHigh    = 48304;
+constexpr UINT kCmdBitrateStd     = 48305;
+constexpr UINT kCmdBitrateLight   = 48306;
+constexpr UINT kCmdToggleHwEnc    = 48307;
+constexpr UINT kCmdTogglePngAlpha = 48308;
+constexpr UINT kCmdOpenIni        = 48309;
 
 #define MMD_D3D9_PLUGIN_ABI_VERSION 1u
 
@@ -217,8 +237,21 @@ BOOL WINAPI hookedGetSaveFileNameW(LPOPENFILENAMEW ofn) {
         return g_origGetSaveFileNameW(ofn);
     }
 
-    static const wchar_t kVideoFilter[] =
+    MediaPipeConfig cfgSnap;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMtx);
+        cfgSnap = g_config;
+    }
+    const bool isHevc = (cfgSnap.mp4Codec == L"h265" || cfgSnap.mp4Codec == L"hevc");
+
+    static const wchar_t kVideoFilterH264[] =
         L"MP4 動画 (H.264) (*.mp4)\0*.mp4\0"
+        L"AVI 動画 (MMD標準) (*.avi)\0*.avi\0"
+        L"透過 MOV 動画 (*.mov)\0*.mov\0"
+        L"PNG 連番画像 (*.png)\0*.png\0"
+        L"All Files (*.*)\0*.*\0";
+    static const wchar_t kVideoFilterH265[] =
+        L"MP4 動画 (H.265/HEVC) (*.mp4)\0*.mp4\0"
         L"AVI 動画 (MMD標準) (*.avi)\0*.avi\0"
         L"透過 MOV 動画 (*.mov)\0*.mov\0"
         L"PNG 連番画像 (*.png)\0*.png\0"
@@ -229,7 +262,7 @@ BOOL WINAPI hookedGetSaveFileNameW(LPOPENFILENAMEW ofn) {
     const LPCWSTR origDefExt = ofn->lpstrDefExt;
     const DWORD origFilterIndex = ofn->nFilterIndex;
 
-    ofn->lpstrFilter = kVideoFilter;
+    ofn->lpstrFilter = isHevc ? kVideoFilterH265 : kVideoFilterH264;
     ofn->nFilterIndex = 1;
     ofn->lpstrTitle = L"動画ファイルに出力 (MP4 / AVI / MOV / PNG)";
     ofn->lpstrDefExt = L"mp4";
@@ -284,7 +317,7 @@ BOOL WINAPI hookedGetSaveFileNameW(LPOPENFILENAMEW ofn) {
         job->ownerHwnd = ofn->hwndOwner;
         job->tempAviPath = tmpAvi;
         job->finalTargetPath = targetPath;
-        job->config = g_config;
+        job->config = cfgSnap;
 
         HANDLE th = CreateThread(nullptr, 0, exportWatcherThread, job, 0, nullptr);
         if (th) {
@@ -338,37 +371,200 @@ bool patchModuleIat(HMODULE mod, const char *dllName, const char *funcName, void
 }
 
 // ---------------------------------------------------------------------------
-// 2. Native MMD Menu Relabeling (WAV -> 音声, AVI出力 -> 動画出力)
+// 2. Native MMD Menu Relabeling + Export Compression Settings Submenu
 // ---------------------------------------------------------------------------
-void relabelMenuItemsRecursive(HMENU menu) {
-    if (!menu)
+void syncExportSettingsMenuChecks() {
+    if (!g_exportSettingsMenu)
         return;
-    const int count = GetMenuItemCount(menu);
-    for (int i = 0; i < count; ++i) {
-        HMENU sub = GetSubMenu(menu, i);
-        if (sub) {
-            relabelMenuItemsRecursive(sub);
-            continue;
-        }
-        wchar_t label[256] = {};
-        if (GetMenuStringW(menu, static_cast<UINT>(i), label, 256, MF_BYPOSITION) <= 0)
-            continue;
+    MediaPipeConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMtx);
+        cfg = g_config;
+    }
+    const bool isHevc = (cfg.mp4Codec == L"h265" || cfg.mp4Codec == L"hevc");
+    auto setChk = [](UINT id, bool on) {
+        CheckMenuItem(g_exportSettingsMenu, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+    };
+    setChk(kCmdCodecH264, !isHevc);
+    setChk(kCmdCodecH265, isHevc);
+    setChk(kCmdBitrateAuto, cfg.mp4BitrateKbps == 0);
+    setChk(kCmdBitrateHigh, cfg.mp4BitrateKbps == 20000);
+    setChk(kCmdBitrateStd, cfg.mp4BitrateKbps == 10000);
+    setChk(kCmdBitrateLight, cfg.mp4BitrateKbps == 5000);
+    setChk(kCmdToggleHwEnc, cfg.preferHwEncoder);
+    setChk(kCmdTogglePngAlpha, cfg.pngKeepAlpha);
+}
 
-        const wchar_t *replacement = nullptr;
-        if (std::wcsstr(label, L"WAV") && (std::wcsstr(label, L"読込") || std::wcsstr(label, L"読込み") || std::wcsstr(label, L"load"))) {
-            replacement = L"音声ﾌｧｲﾙ読込 (WAV/MP3)(&W)";
-        } else if (std::wcsstr(label, L"AVI") && (std::wcsstr(label, L"出力") || std::wcsstr(label, L"render"))) {
-            replacement = L"動画ﾌｧｲﾙに出力 (MP4/AVI)(&V)";
+bool handleExportSettingsCommand(HWND hwnd, UINT cmd) {
+    bool changed = false;
+    std::filesystem::path iniToOpen;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMtx);
+        switch (cmd) {
+            case kCmdCodecH264:      g_config.mp4Codec = L"h264"; changed = true; break;
+            case kCmdCodecH265:      g_config.mp4Codec = L"h265"; changed = true; break;
+            case kCmdBitrateAuto:    g_config.mp4BitrateKbps = 0; changed = true; break;
+            case kCmdBitrateHigh:    g_config.mp4BitrateKbps = 20000; changed = true; break;
+            case kCmdBitrateStd:     g_config.mp4BitrateKbps = 10000; changed = true; break;
+            case kCmdBitrateLight:   g_config.mp4BitrateKbps = 5000; changed = true; break;
+            case kCmdToggleHwEnc:    g_config.preferHwEncoder = !g_config.preferHwEncoder; changed = true; break;
+            case kCmdTogglePngAlpha: g_config.pngKeepAlpha = !g_config.pngKeepAlpha; changed = true; break;
+            case kCmdOpenIni: {
+                std::error_code ec;
+                if (!std::filesystem::exists(g_iniPath, ec)) {
+                    saveConfigToFile(g_iniPath, g_config);
+                }
+                iniToOpen = g_iniPath;
+                break;
+            }
+            default:
+                return false;
         }
-
-        if (replacement) {
-            MENUITEMINFOW mii{};
-            mii.cbSize = sizeof(mii);
-            mii.fMask = MIIM_STRING;
-            mii.dwTypeData = const_cast<LPWSTR>(replacement);
-            SetMenuItemInfoW(menu, static_cast<UINT>(i), TRUE, &mii);
+        if (changed && !g_iniPath.empty()) {
+            saveConfigToFile(g_iniPath, g_config);
         }
     }
+    if (changed) {
+        syncExportSettingsMenuChecks();
+    }
+    if (!iniToOpen.empty()) {
+        ShellExecuteW(hwnd, L"open", iniToOpen.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    return true;
+}
+
+LRESULT CALLBACK mainWindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_COMMAND && lp == 0) {
+        const UINT cmd = LOWORD(wp);
+        if (cmd >= kCmdCodecH264 && cmd <= kCmdOpenIni) {
+            if (handleExportSettingsCommand(hwnd, cmd))
+                return 0;
+        }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, mainWindowSubclassProc, id);
+        g_mainHwnd = nullptr;
+        g_exportSettingsMenu = nullptr;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void relabelAndInsertExportMenu(HMENU menuBar) {
+    if (!menuBar)
+        return;
+
+    HMENU fileMenu = nullptr;
+    int insertAfterAviPos = -1;
+
+    const int topCount = GetMenuItemCount(menuBar);
+    for (int t = 0; t < topCount; ++t) {
+        HMENU sub = GetSubMenu(menuBar, t);
+        if (!sub)
+            continue;
+        wchar_t topLabel[128] = {};
+        GetMenuStringW(menuBar, static_cast<UINT>(t), topLabel, 128, MF_BYPOSITION);
+        const bool isFileMenu = (t == 0) || std::wcsstr(topLabel, L"(&F)") ||
+                                std::wcsstr(topLabel, L"ﾌｧｲﾙ") || std::wcsstr(topLabel, L"ファイル") ||
+                                std::wcsstr(topLabel, L"File");
+        if (isFileMenu && !fileMenu)
+            fileMenu = sub;
+
+        const int count = GetMenuItemCount(sub);
+        for (int i = 0; i < count; ++i) {
+            if (GetSubMenu(sub, i) != nullptr)
+                continue;
+            wchar_t label[256] = {};
+            if (GetMenuStringW(sub, static_cast<UINT>(i), label, 256, MF_BYPOSITION) <= 0)
+                continue;
+
+            const wchar_t *replacement = nullptr;
+            if (std::wcsstr(label, L"WAV") && (std::wcsstr(label, L"読込") || std::wcsstr(label, L"読込み") || std::wcsstr(label, L"load"))) {
+                replacement = L"音声ﾌｧｲﾙ読込 (WAV/MP3)(&W)";
+            } else if (std::wcsstr(label, L"AVI") && (std::wcsstr(label, L"出力") || std::wcsstr(label, L"render"))) {
+                replacement = L"動画ﾌｧｲﾙに出力 (MP4/AVI)(&V)";
+                if (sub == fileMenu)
+                    insertAfterAviPos = i + 1;
+            }
+
+            if (replacement) {
+                MENUITEMINFOW mii{};
+                mii.cbSize = sizeof(mii);
+                mii.fMask = MIIM_STRING;
+                mii.dwTypeData = const_cast<LPWSTR>(replacement);
+                SetMenuItemInfoW(sub, static_cast<UINT>(i), TRUE, &mii);
+            }
+        }
+    }
+
+    if (fileMenu && !g_exportSettingsMenu) {
+        HMENU popup = CreatePopupMenu();
+        if (popup) {
+            AppendMenuW(popup, MF_STRING, kCmdCodecH264,      L"MP4 圧縮: H.264 (標準・高互換)");
+            AppendMenuW(popup, MF_STRING, kCmdCodecH265,      L"MP4 圧縮: H.265 / HEVC (高圧縮)");
+            AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(popup, MF_STRING, kCmdBitrateAuto,    L"MP4 画質: 自動ビットレート (推奨)");
+            AppendMenuW(popup, MF_STRING, kCmdBitrateHigh,    L"MP4 画質: 高画質 (20 Mbps)");
+            AppendMenuW(popup, MF_STRING, kCmdBitrateStd,     L"MP4 画質: 標準 (10 Mbps)");
+            AppendMenuW(popup, MF_STRING, kCmdBitrateLight,   L"MP4 画質: 軽量 (5 Mbps)");
+            AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(popup, MF_STRING, kCmdToggleHwEnc,    L"ハードウェアエンコード優先 (GPU)");
+            AppendMenuW(popup, MF_STRING, kCmdTogglePngAlpha, L"PNG 連番の透過(アルファ)を保持");
+            AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(popup, MF_STRING, kCmdOpenIni,        L"設定ファイルを開く (MMD_MediaPipe.ini)");
+
+            bool inserted = false;
+            if (insertAfterAviPos >= 0) {
+                inserted = (InsertMenuW(fileMenu, static_cast<UINT>(insertAfterAviPos),
+                                        MF_BYPOSITION | MF_POPUP,
+                                        reinterpret_cast<UINT_PTR>(popup),
+                                        L"動画出力設定 (MP4/MOV/PNG)") != FALSE);
+            } else {
+                inserted = (AppendMenuW(fileMenu, MF_POPUP,
+                                        reinterpret_cast<UINT_PTR>(popup),
+                                        L"動画出力設定 (MP4/MOV/PNG)") != FALSE);
+            }
+            if (inserted) {
+                g_exportSettingsMenu = popup;
+                syncExportSettingsMenuChecks();
+            } else {
+                DestroyMenu(popup);
+            }
+        }
+    }
+}
+
+void attachUiOnMmdThread(HWND hwnd) {
+    if (g_uiAttached.exchange(true))
+        return;
+    hwnd = GetAncestor(hwnd, GA_ROOT);
+    if (!hwnd)
+        return;
+    HMENU bar = GetMenu(hwnd);
+    if (!bar)
+        return;
+    relabelAndInsertExportMenu(bar);
+    if (SetWindowSubclass(hwnd, mainWindowSubclassProc, kSubclassId, 0)) {
+        g_mainHwnd = hwnd;
+    }
+    DrawMenuBar(hwnd);
+}
+
+LRESULT CALLBACK callWndProcAttachHook(int code, WPARAM wp, LPARAM lp) {
+    if (code >= 0 && lp && !g_uiAttached.load(std::memory_order_acquire)) {
+        const auto *cwp = reinterpret_cast<const CWPSTRUCT *>(lp);
+        if (cwp->hwnd) {
+            HWND root = GetAncestor(cwp->hwnd, GA_ROOT);
+            wchar_t cls[128] = {};
+            if (root && GetMenu(root) && GetClassNameW(root, cls, 128) > 0 &&
+                std::wcscmp(cls, L"Polygon Movie Maker") == 0) {
+                attachUiOnMmdThread(root);
+                if (g_uiHook) {
+                    UnhookWindowsHookEx(g_uiHook);
+                    g_uiHook = nullptr;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_uiHook, code, wp, lp);
 }
 
 BOOL CALLBACK enumMmdMainWindowProc(HWND hwnd, LPARAM lp) {
@@ -390,10 +586,10 @@ DWORD WINAPI menuRelabelWatcherThread(LPVOID) {
         HWND hwnd = nullptr;
         EnumWindows(enumMmdMainWindowProc, reinterpret_cast<LPARAM>(&hwnd));
         if (hwnd) {
-            HMENU bar = GetMenu(hwnd);
-            if (bar) {
-                relabelMenuItemsRecursive(bar);
-                DrawMenuBar(hwnd);
+            DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+            if (tid != 0) {
+                g_uiHook = SetWindowsHookExW(WH_CALLWNDPROC, callWndProcAttachHook, nullptr, tid);
+                SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr);
             }
             return 0;
         }
@@ -403,7 +599,11 @@ DWORD WINAPI menuRelabelWatcherThread(LPVOID) {
 }
 
 void initRuntime() {
-    g_config = loadConfig(g_selfModule);
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMtx);
+        g_iniPath = resolveIniPath(g_selfModule);
+        g_config = loadConfigFromFile(g_iniPath);
+    }
     if (!g_config.enable)
         return;
 

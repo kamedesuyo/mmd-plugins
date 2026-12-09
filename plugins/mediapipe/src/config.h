@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace mmd_mediapipe {
@@ -95,18 +96,69 @@ inline MediaPipeConfig loadConfigFromFile(const std::filesystem::path &iniPath) 
     return cfg;
 }
 
-inline MediaPipeConfig loadConfig(HMODULE selfMod) {
+inline std::filesystem::path resolveIniPath(HMODULE selfMod) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path exeIni = getExeDir() / L"MMD_MediaPipe.ini";
     if (fs::exists(exeIni, ec) && !ec)
-        return loadConfigFromFile(exeIni);
+        return exeIni;
     if (selfMod) {
         fs::path modIni = getModuleDir(selfMod) / L"MMD_MediaPipe.ini";
         if (fs::exists(modIni, ec) && !ec)
-            return loadConfigFromFile(modIni);
+            return modIni;
+        return modIni;
     }
-    return MediaPipeConfig{};
+    return exeIni;
+}
+
+inline bool saveConfigToFile(const std::filesystem::path &iniPath, const MediaPipeConfig &cfg) {
+    if (iniPath.empty())
+        return false;
+    auto wideToAscii = [](const std::wstring &w) {
+        std::string out;
+        out.reserve(w.size());
+        for (wchar_t c : w)
+            out.push_back((c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?');
+        return out;
+    };
+
+    std::filesystem::path tmpPath = iniPath;
+    tmpPath += L".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs)
+            return false;
+        ofs << "[General]\r\n"
+            << "Enable=" << (cfg.enable ? 1 : 0) << "\r\n"
+            << "WriteSidecarMeta=" << (cfg.writeSidecarMeta ? 1 : 0) << "\r\n"
+            << "DebugLog=" << (cfg.debugLog ? 1 : 0) << "\r\n\r\n"
+            << "[Export]\r\n"
+            << "DefaultFormat=" << wideToAscii(cfg.defaultFormat) << "\r\n"
+            << "Mp4Codec=" << wideToAscii(cfg.mp4Codec) << "\r\n"
+            << "Mp4BitrateKbps=" << cfg.mp4BitrateKbps << "\r\n"
+            << "PreferHwEncoder=" << (cfg.preferHwEncoder ? 1 : 0) << "\r\n"
+            << "MovCodec=" << wideToAscii(cfg.movCodec) << "\r\n"
+            << "PngKeepAlpha=" << (cfg.pngKeepAlpha ? 1 : 0) << "\r\n\r\n"
+            << "[BackgroundVideo]\r\n"
+            << "BgCache=" << (cfg.bgCache ? 1 : 0) << "\r\n"
+            << "BgCacheMB=" << cfg.bgCacheMB << "\r\n"
+            << "BgPrefetchFrames=" << cfg.bgPrefetchFrames << "\r\n\r\n"
+            << "[Audio]\r\n"
+            << "AudioCacheDays=" << cfg.audioCacheDays << "\r\n"
+            << "MaxSampleRate=" << cfg.maxSampleRate << "\r\n";
+        if (!ofs.good())
+            return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
+    return true;
+}
+
+inline MediaPipeConfig loadConfig(HMODULE selfMod) {
+    return loadConfigFromFile(resolveIniPath(selfMod));
 }
 
 } // namespace mmd_mediapipe
