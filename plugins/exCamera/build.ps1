@@ -11,7 +11,7 @@ try {
     New-Item -ItemType Directory -Force 'x64' | Out-Null
 
     Write-Host "[build] Compiling x64\mmd-exCamera.dll ..."
-    & $compiler -std=c++17 -O2 -Wall -Wextra -Werror -static -shared -s -I../../include -Isrc src/mmd_exCamera.cpp -o x64/mmd-exCamera.dll -luser32
+    & $compiler -std=c++17 -O2 -Wall -Wextra -Werror -static -shared -s -I../../include -Isrc src/mmd_exCamera.cpp -o x64/mmd-exCamera.dll -luser32 -lshell32
     if ($LASTEXITCODE) { throw 'Failed to build x64\mmd-exCamera.dll' }
     Write-Host "[build] Built x64\mmd-exCamera.dll"
 

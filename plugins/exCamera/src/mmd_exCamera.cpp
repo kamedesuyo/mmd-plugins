@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shellapi.h>
 
 #include "mmd_d3d9_plugin.h"
 #include "camera_types.h"
@@ -29,6 +30,7 @@ static constexpr UINT kCmdClearHistory = 0xE705u;
 static constexpr UINT kCmdRepairLinks = 0xE706u;
 static constexpr UINT kCmdApplyMaroyaka = 0xE707u;
 static constexpr UINT kCmdDiagnostics = 0xE708u;
+static constexpr UINT kCmdOpenIni = 0xE709u;
 
 class UxCameraRuntime {
 public:
@@ -168,6 +170,15 @@ public:
                 }
                 return true;
             }
+            case kCmdOpenIni: {
+                if (GetFileAttributesA(iniPath_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    saveUxCameraConfig(iniPath_, config_);
+                }
+                if (hookedHwnd_) {
+                    ShellExecuteA(hookedHwnd_, "open", iniPath_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                return true;
+            }
             default:
                 return false;
         }
@@ -299,17 +310,12 @@ private:
         uxMenu_ = CreatePopupMenu();
         if (!uxMenu_) return;
 
-        AppendMenuW(uxMenu_, MF_STRING, kCmdUndo, L"元に戻す(&Z)\tCtrl+Z");
-        AppendMenuW(uxMenu_, MF_STRING, kCmdRedo, L"やり直し(&Y)\tCtrl+Y");
-        AppendMenuW(uxMenu_, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(uxMenu_, MF_STRING, kCmdToggleUndo, L"カメラの元に戻す・やり直しを有効にする");
+        AppendMenuW(uxMenu_, MF_STRING, kCmdToggleUndo, L"カメラの元に戻す・やり直しを有効にする (Ctrl+Z / Ctrl+Y)");
         AppendMenuW(uxMenu_, MF_STRING, kCmdToggleKeyframeUndo, L"キーフレーム編集も元に戻す対象にする");
-        AppendMenuW(uxMenu_, MF_STRING, kCmdClearHistory, L"操作履歴をクリア");
         AppendMenuW(uxMenu_, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(uxMenu_, MF_STRING, kCmdRepairLinks, L"キーフレームのリンク修復を実行...");
         AppendMenuW(uxMenu_, MF_STRING, kCmdApplyMaroyaka, L"カメラまろやか処理を適用...");
         AppendMenuW(uxMenu_, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(uxMenu_, MF_STRING, kCmdDiagnostics, L"動作ステータス・診断情報...");
+        AppendMenuW(uxMenu_, MF_STRING, kCmdOpenIni, L"設定ファイルを開く (MMD_ExCamera.ini)");
 
         HMENU editMenu = findEditSubmenu(mainMenu);
         bool inserted = false;

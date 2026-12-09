@@ -332,7 +332,7 @@ class GuardRuntime {
 
         AppendMenuW(popup, MF_STRING, kCmdBackupNow, L"今すぐバックアップ(&B)");
         AppendMenuW(popup, MF_STRING, kCmdOpenBackupDir, L"バックアップフォルダを開く(&F)");
-        AppendMenuW(popup, MF_STRING, kCmdOpenCrashDir, L"クラッシュログフォルダを開く(&L)");
+        AppendMenuW(popup, MF_STRING, kCmdOpenCrashDir, L"緊急保存フォルダを開く(&E)");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, kCmdToggleAutoBackup, L"自動バックアップを有効にする(&A)");
         AppendMenuW(popup, MF_STRING, kCmdToggleSaveBefore, L"バックアップ前に上書き保存する(&S)");
@@ -352,9 +352,6 @@ class GuardRuntime {
             AppendMenuW(popup, MF_STRING, kCmdToggleVmdSanitize, L"VMD 読み込み不具合の自動補正(&V)");
             AppendMenuW(popup, MF_STRING, kCmdToggleClearRt, L"PMM 連続読み込み時に描画バッファを初期化(&T)");
         }
-
-        AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(popup, MF_STRING, kCmdDiagnostics, L"動作ステータス・診断情報(&D)...");
 
         HMENU helpMenu = findHelpSubmenu(menuBar);
         bool attached = false;

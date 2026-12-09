@@ -98,8 +98,6 @@ void updateMenuCheckStates(UxModelRuntime &rt) {
     setChk(kCmdToggleDragSelect,   rt.config.dragRowSelect);
     setChk(kCmdToggleDisableIme,   rt.config.disableMainIme);
     setChk(kCmdToggleCrossPaste,   rt.config.crossRowPaste);
-    setChk(kCmdToggleQuadView,     rt.config.quadView.enabled);
-    setChk(kCmdToggleOrderPreview, rt.config.liveOrderPreview);
 }
 
 HMENU findEditSubmenu(HMENU menuBar) {
@@ -146,9 +144,6 @@ void attachMenuToMainWindow(UxModelRuntime &rt, HWND hwnd) {
     AppendMenuW(sub, MF_STRING, kCmdToggleDragSelect,   L"名前欄ドラッグで複数行を選択");
     AppendMenuW(sub, MF_STRING, kCmdToggleDisableIme,   L"メイン画面で IME を自動オフ");
     AppendMenuW(sub, MF_STRING, kCmdToggleCrossPaste,   L"別行ペースト＆左右反転ペースト");
-    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sub, MF_STRING, kCmdToggleQuadView,     L"4面図オーバーレイ表示");
-    AppendMenuW(sub, MF_STRING, kCmdToggleOrderPreview, L"描画順・演算順のリアルタイムプレビュー");
     AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sub, MF_STRING, kCmdSaveConfig,         L"設定ファイルを開く (MMD_ExKeyframe.ini)");
 

@@ -48,6 +48,70 @@ void writeDebugLog(const std::string &msg) {
     std::fclose(f);
 }
 
+void relabelMenuItemsRecursive(HMENU menu) {
+    if (!menu)
+        return;
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+        HMENU sub = GetSubMenu(menu, i);
+        if (sub) {
+            relabelMenuItemsRecursive(sub);
+            continue;
+        }
+        wchar_t label[256] = {};
+        if (GetMenuStringW(menu, static_cast<UINT>(i), label, 256, MF_BYPOSITION) <= 0)
+            continue;
+
+        const wchar_t *replacement = nullptr;
+        if (std::wcsstr(label, L"WAV") && (std::wcsstr(label, L"読込") || std::wcsstr(label, L"読込み") || std::wcsstr(label, L"load"))) {
+            replacement = L"音声ﾌｧｲﾙ読込 (WAV/MP3)(&W)";
+        } else if (std::wcsstr(label, L"背景") && std::wcsstr(label, L"AVI")) {
+            replacement = L"背景動画ﾌｧｲﾙ読込 (AVI/MP4)(&A)";
+        } else if (std::wcsstr(label, L"AVI") && (std::wcsstr(label, L"出力") || std::wcsstr(label, L"render"))) {
+            replacement = L"動画ﾌｧｲﾙに出力 (AVI/MP4)(&V)";
+        }
+
+        if (replacement) {
+            MENUITEMINFOW mii{};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_STRING;
+            mii.dwTypeData = const_cast<LPWSTR>(replacement);
+            SetMenuItemInfoW(menu, static_cast<UINT>(i), TRUE, &mii);
+        }
+    }
+}
+
+BOOL CALLBACK enumMmdMainWindowProc(HWND hwnd, LPARAM lp) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || !GetMenu(hwnd))
+        return TRUE;
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    if (std::wcscmp(cls, L"Polygon Movie Maker") == 0) {
+        *reinterpret_cast<HWND *>(lp) = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+DWORD WINAPI menuRelabelWatcherThread(LPVOID) {
+    for (int i = 0; i < 100; ++i) {
+        HWND hwnd = nullptr;
+        EnumWindows(enumMmdMainWindowProc, reinterpret_cast<LPARAM>(&hwnd));
+        if (hwnd) {
+            HMENU bar = GetMenu(hwnd);
+            if (bar) {
+                relabelMenuItemsRecursive(bar);
+                DrawMenuBar(hwnd);
+            }
+            return 0;
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
 void initRuntime() {
     g_config = loadConfig(g_selfModule);
     if (!g_config.enable)
@@ -63,6 +127,13 @@ void initRuntime() {
         writeDebugLog("initialized (bgCache=" + std::to_string(g_config.bgCache ? 1 : 0) +
                       ", sidecar=" + std::to_string(g_config.writeSidecarMeta ? 1 : 0) +
                       ", prunedAudio=" + std::to_string(pruned) + ")");
+    }
+
+    // Relabel MMD's WAV/AVI menu items to reflect extended audio/video support.
+    if (GetProcAddress(GetModuleHandleW(nullptr), "ExpGetEnglishMode") != nullptr) {
+        HANDLE th = CreateThread(nullptr, 0, menuRelabelWatcherThread, nullptr, 0, nullptr);
+        if (th)
+            CloseHandle(th);
     }
 }
 
